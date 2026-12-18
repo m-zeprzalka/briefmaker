@@ -1,0 +1,101 @@
+"""Self-host the curated fonts.
+
+Reads the font pairs from lib/gen/catalog.ts, pulls the woff2 files from the Fontsource packages on npm,
+keeps the latin and latin-ext subsets in the weights the pairs use, checks that every family covers the
+Polish alphabet, cuts tiny specimen subsets for the pair picker and writes the @font-face catalogues.
+
+Run after changing `fontPairs`:
+    pip install fonttools brotli
+    python3 scripts/fonts.py
+"""
+import json, os, re, subprocess, sys, tarfile, shutil, io
+from fontTools.ttLib import TTFont
+from fontTools import subset
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = os.path.join(ROOT, ".fonts-cache")
+os.makedirs(WORK, exist_ok=True)
+OUT = f"{ROOT}/public/fonts"
+SAMPLE = "Zażółć gęślą jaźń" + "Pchnąć w tę łódź jeża lub ośm skrzyń fig. 0123456789"
+POLISH = "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ"
+RANGES = {
+    "latin": "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD",
+    "latin-ext": "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF",
+}
+slug = lambda f: f.lower().replace(" ", "-")
+
+def read_pairs():
+    """Families and weights straight from the catalogue, so the two never drift apart."""
+    text = open(f"{ROOT}/lib/gen/catalog.ts", encoding="utf-8").read()
+    block = text[text.index("export const fontPairs"):text.index("export const pairById")]
+    out = {}
+    def add(name, weights):
+        out.setdefault(name, set()).update(weights)
+    for row in re.findall(r"\{ id: .*?\},?\n", block):
+        get = lambda key: re.search(key + r': "([^"]+)"', row)
+        nums = lambda key: [int(x) for x in re.search(key + r": \[([^\]]+)\]", row).group(1).split(",")]
+        add(get("display").group(1), nums("displayWght"))
+        add(get("body").group(1), nums("bodyWght"))
+        if get("mono"): add(get("mono").group(1), [400, 500])
+    return [{"family": k, "weights": sorted(v)} for k, v in out.items()]
+
+families = read_pairs()
+shutil.rmtree(OUT, ignore_errors=True)
+os.makedirs(f"{OUT}/specimen", exist_ok=True)
+css, spec_css, licenses, report = [], [], [], []
+
+def in_range(cp, rng):
+    for part in rng.split(","):
+        a, _, b = part[2:].partition("-")
+        lo, hi = int(a, 16), int(b or a, 16)
+        if lo <= cp <= hi: return True
+    return False
+
+for fam in families:
+    name, weights = fam["family"], fam["weights"]
+    s = slug(name)
+    pkg = f"@fontsource/{s}"
+    dest = f"{WORK}/{s}"
+    if not os.path.isdir(dest):
+        tgz = subprocess.run(["npm", "pack", pkg, "--silent"], cwd=WORK, capture_output=True, text=True).stdout.strip().split("\n")[-1]
+        os.makedirs(dest)
+        with tarfile.open(f"{WORK}/{tgz}") as t:
+            t.extractall(dest, filter="data")
+        os.remove(f"{WORK}/{tgz}")
+    meta = json.load(open(f"{dest}/package/package.json"))
+    licenses.append((name, meta.get("license", "?"), meta.get("version", "?")))
+    os.makedirs(f"{OUT}/{s}", exist_ok=True)
+    covered = set()
+    for w in weights:
+        for sub in ("latin", "latin-ext"):
+            src = f"{dest}/package/files/{s}-{sub}-{w}-normal.woff2"
+            if not os.path.exists(src):
+                report.append(f"MISSING {name} {w} {sub}")
+                continue
+            fn = f"{s}-{sub}-{w}.woff2"
+            shutil.copy(src, f"{OUT}/{s}/{fn}")
+            font = TTFont(src)
+            cmap = set(font.getBestCmap().keys())
+            covered |= cmap
+            css.append(f"@font-face{{font-family:\"{name}\";font-style:normal;font-weight:{w};font-display:swap;src:url({s}/{fn}) format(\"woff2\");unicode-range:{RANGES[sub]}}}")
+            # specimen: only the glyphs of the sample lines that live in this subset file
+            want = [ord(c) for c in set(SAMPLE) if ord(c) in cmap and in_range(ord(c), RANGES[sub])]
+            if want:
+                opt = subset.Options(); opt.flavor = "woff2"; opt.layout_features = ["kern", "liga"]; opt.notdef_outline = True; opt.name_IDs = []; opt.hinting = False
+                sf = TTFont(src); ss = subset.Subsetter(opt); ss.populate(unicodes=want); ss.subset(sf)
+                sfn = f"{s}-{sub}-{w}.woff2"; sf.flavor = "woff2"; sf.save(f"{OUT}/specimen/{sfn}")
+                rng = ",".join(f"U+{c:04X}" for c in sorted(want))
+                spec_css.append(f"@font-face{{font-family:\"{name} specimen\";font-style:normal;font-weight:{w};font-display:swap;src:url(specimen/{sfn}) format(\"woff2\");unicode-range:{rng}}}")
+    miss = [c for c in POLISH if ord(c) not in covered]
+    report.append(f"{'OK ' if not miss else 'NO '} {name:26} {weights} polish_missing={''.join(miss) or '-'}")
+
+open(f"{OUT}/catalog.css", "w").write("/* Curated fonts, self-hosted (latin + latin-ext). Generated by scripts/fonts.py; do not edit. */\n" + "\n".join(css) + "\n")
+open(f"{OUT}/specimen.css", "w").write("/* Specimen cuts: only the glyphs of the two sample lines. Generated; do not edit. */\n" + "\n".join(spec_css) + "\n")
+with open(f"{OUT}/LICENSES.md", "w") as f:
+    f.write("# Font licences\n\nFont files in this folder come from the Fontsource packages listed below and keep their original licences.\n\n| Family | Licence | Fontsource version |\n|---|---|---|\n")
+    for n, l, v in licenses: f.write(f"| {n} | {l} | {v} |\n")
+print("\n".join(report))
+if any(r.startswith(("NO", "MISSING")) for r in report):
+    sys.exit("Some families lack Polish glyphs or weights: fix lib/gen/catalog.ts")
+size = lambda d: sum(os.path.getsize(os.path.join(r, x)) for r, _, fs in os.walk(d) for x in fs)
+print("full", round(size(OUT) / 1024), "KB; specimen", round(size(f"{OUT}/specimen") / 1024), "KB; faces", len(css), len(spec_css))
